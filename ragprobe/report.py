@@ -5,6 +5,7 @@ import math
 import os
 import re
 from collections import Counter, defaultdict
+from html import escape
 from pathlib import Path
 from statistics import mean, median
 
@@ -258,7 +259,8 @@ def run_dashboard() -> None:
     import httpx
     import streamlit as st
 
-    st.set_page_config(page_title="rag-probe", layout="wide")
+    st.set_page_config(page_title="rag-probe", page_icon=":material/analytics:", layout="wide")
+    st.html(Path(__file__).resolve().with_name("workspace.css"))
     api_base = os.getenv("RAGPROBE_API_URL", "http://127.0.0.1:8001").rstrip("/")
     target_ui = os.getenv("RAGPROBE_TARGET_UI", "http://127.0.0.1:8501")
 
@@ -276,35 +278,42 @@ def run_dashboard() -> None:
             return None
         return payload
 
-    st.title("rag-probe")
     target = call("GET", "/target")
+    st.html(f"""
+        <div class="masthead">
+            <div class="brand"><span class="brand-mark" aria-hidden="true">RP</span> rag-probe</div>
+            <nav class="masthead-links" aria-label="Project tools">
+                <a href="{escape(target_ui, quote=True)}" target="_blank" rel="noopener">Adaptive RAG</a>
+                <a href="{escape(api_base, quote=True)}/docs" target="_blank" rel="noopener">Evaluator API</a>
+            </nav>
+        </div>
+        <header class="page-intro">
+            <h1>RAG evaluation</h1>
+            <p>Send a request to Adaptive RAG or run a suite to see where answers fail.</p>
+        </header>
+    """)
     if target is None:
         st.stop()
-    st.caption(f"Project 2 API {api_base}  ·  Project 1 target {target['base_url']}")
-    if target["online"]:
-        st.success("Adaptive RAG is reachable")
-    else:
-        st.warning("Adaptive RAG is currently unreachable")
-    left, right = st.columns(2)
-    left.link_button("Open Project 1 chat", target_ui)
-    right.link_button("Open Project 1 API docs", f"{target['base_url']}/docs")
+    target_state = "Connected" if target["online"] else "Unreachable"
+    st.html(
+        f'<div class="target-state" data-online="{str(target["online"]).lower()}">'
+        f'<b>{target_state}</b><span>{escape(target["base_url"])}</span></div>'
+    )
+    saved = call("GET", "/runs") or []
 
-    people, agent, results = st.columns(3)
-    with people.container(border=True):
-        st.markdown("**Simulated users**")
-        st.caption("Personas, tasks, and follow-up turns")
-    with agent.container(border=True):
-        st.markdown("**Adaptive RAG**")
-        st.caption("Project 1 answers over HTTP")
-    with results.container(border=True):
-        st.markdown("**Evaluation**")
-        st.caption("Rule checks, judge, and ranked failures")
-
-    probe, runs, compare, load = st.tabs(("Live probe", "Evaluation runs", "Compare", "Local load"))
-    with probe:
+    def live_probe():
+        st.header("Live probe")
+        st.caption("Send one question in a fresh session.")
         with st.form("live-probe"):
-            question = st.text_input("Question for Adaptive RAG", max_chars=2000)
-            submitted = st.form_submit_button("Send to Project 1")
+            question = st.text_area(
+                "Question for Adaptive RAG",
+                placeholder="What is the daily meal reimbursement cap in the travel policy?",
+                max_chars=2000,
+                height=112,
+            )
+            submitted = st.form_submit_button(
+                "Send to Project 1", type="primary", icon=":material/send:"
+            )
         if submitted:
             if question.strip():
                 with st.spinner("Waiting for Adaptive RAG..."):
@@ -314,10 +323,11 @@ def run_dashboard() -> None:
             else:
                 st.warning("Enter a question.")
         if reply := st.session_state.get("probe_reply"):
-            status, latency, route = st.columns(3)
-            status.metric("Target HTTP status", reply["status_code"] or "Unavailable")
-            latency.metric("Latency", format_seconds(reply["latency_seconds"]))
-            route.metric("Reported route", reply["route"] or "Skipped")
+            st.caption(
+                f"HTTP {reply['status_code'] or 'unavailable'}  |  "
+                f"{format_seconds(reply['latency_seconds'])}  |  "
+                f"Route {reply['route'] or 'unavailable'}"
+            )
             if reply["error"]:
                 st.error(reply["error"])
             elif reply["answer"]:
@@ -327,10 +337,38 @@ def run_dashboard() -> None:
                 st.code(f"POST {reply['request_url']}", language=None)
                 st.text(f"Session ID  {reply['session_id']}")
                 st.text(reply["question"])
-            st.table([{"Check": name, "Result": outcome} for name, outcome in reply["checks"].items()])
+            with st.expander("Rule checks"):
+                st.table([{"Check": name, "Result": outcome} for name, outcome in reply["checks"].items()])
 
-    saved = call("GET", "/runs") or []
-    with runs:
+    def latest_run():
+        st.header("Latest evaluation")
+        if not saved:
+            st.caption("Run an evaluation to see request results here.")
+            return
+        detail = call("GET", f"/runs/{saved[0]}")
+        if not detail:
+            return
+        run = detail["run"]
+        summary = summarize(run["results"])
+        st.subheader(run["name"])
+        checks = failure_rows(run["results"])
+        st.table([
+            {"Measure": "HTTP 200", "Result": f"{summary['http_200']} / {summary['cases']}"},
+            {"Measure": "Median latency", "Result": format_seconds(summary["median_seconds"])},
+            {"Measure": "Most common failure", "Result": (
+                checks[0]["check"].replace("_", " ") if checks else "None recorded"
+            )},
+        ])
+        st.button(
+            "View evaluation", icon=":material/description:", on_click=open_evaluation
+        )
+
+    def open_evaluation():
+        st.session_state["evaluation_view"] = "Runs"
+        st.session_state["saved_evaluation"] = saved[0]
+
+    def evaluations():
+        st.header("Evaluation runs")
         with st.form("evaluation-run"):
             name = st.text_input("Run name")
             suites = {
@@ -341,10 +379,11 @@ def run_dashboard() -> None:
                 "all": "All fixed cases",
             }
             split = st.selectbox("Suite", list(suites), format_func=suites.get)
-            upload = st.checkbox("Upload test policy and replace Project 1's active document")
+            upload = st.checkbox("Upload fictional test policy")
+            st.caption("Uploading replaces the active document in Adaptive RAG.")
             scoring = st.checkbox("Score with Gemini and Ragas")
             simulate = st.checkbox("Adapt persona follow-ups with Gemini")
-            start = st.form_submit_button("Start evaluation")
+            start = st.form_submit_button("Start evaluation", type="primary", icon=":material/play_arrow:")
         if start:
             job = call(
                 "POST", "/runs",
@@ -370,12 +409,14 @@ def run_dashboard() -> None:
 
         watch_run()
         if saved:
-            st.caption("Saved runs reflect the version of Project 1 tested at the time.")
-            selected = st.selectbox("Saved evaluation", saved)
+            st.subheader("Saved evaluations")
+            selected = st.selectbox("Saved evaluation", saved, key="saved_evaluation")
             detail = call("GET", f"/runs/{selected}")
             if detail:
-                st.markdown(detail["report"])
                 records = detail["run"]["results"]
+                st.caption("The results reflect the target version used for this run.")
+                with st.expander("Evaluation report", expanded=True):
+                    st.markdown(detail["report"])
                 if records:
                     record_index = st.selectbox(
                         "Request transcript", range(len(records)),
@@ -384,7 +425,7 @@ def run_dashboard() -> None:
                         ),
                     )
                     record = records[record_index]
-                    with st.expander("View turns and response", expanded=False):
+                    with st.expander("View conversation", expanded=False):
                         st.code(f"POST {detail['run']['base_url'].rstrip('/')}/rag/query", language=None)
                         st.text(f"Session ID  {record['session_id']}")
                         turns = [*record["setup"], record]
@@ -398,32 +439,36 @@ def run_dashboard() -> None:
                     json.dumps(detail["run"], indent=2, ensure_ascii=False),
                     file_name=f"{selected}.json",
                     mime="application/json",
+                    icon=":material/download:",
                 )
         else:
             st.info("Saved evaluations will appear here.")
 
-    with compare:
+    def compare_view():
+        st.header("Compare evaluations")
         if len(saved) < 2:
             st.info("Save two evaluations to compare them.")
         else:
             with st.form("compare"):
                 first = st.selectbox("Run A", saved, index=1)
                 second = st.selectbox("Run B", saved, index=0)
-                submitted = st.form_submit_button("Compare runs")
+                submitted = st.form_submit_button("Compare runs", type="primary", icon=":material/compare_arrows:")
             if submitted:
                 st.session_state["comparison"] = call(
                     "GET", "/compare", params={"first": first, "second": second}
                 )
             if comparison := st.session_state.get("comparison"):
-                st.caption(f"{comparison['first']} → {comparison['second']}")
+                st.caption(f"Comparing {comparison['first']} with {comparison['second']}")
                 if not comparison["comparable"]:
                     st.warning("The case set, target, or judge differs between these runs.")
                 st.table(comparison["rows"])
 
-    with load:
+    def load_view():
+        st.header("Local load")
+        st.caption("Send 40 health checks and count HTTP responses.")
         with st.form("local-load"):
             health = st.selectbox("Health endpoint", ["Evaluator", "Project 1"])
-            submitted = st.form_submit_button("Send 40 local health requests")
+            submitted = st.form_submit_button("Run health checks", type="primary", icon=":material/speed:")
         if submitted:
             with st.spinner("Sending requests..."):
                 st.session_state["load_result"] = call(
@@ -433,6 +478,25 @@ def run_dashboard() -> None:
             st.caption(result["url"])
             st.table([{"Outcome": status, "Count": count} for status, count in result["counts"].items()])
             st.write(result["rate_limit"])
+
+    views = ("Live probe", "Runs", "Compare", "Local load")
+    with st.container(key="view_navigation"):
+        view = st.segmented_control(
+            "Evaluation view", views, default=views[0], key="evaluation_view",
+            label_visibility="collapsed",
+        )
+    if view == "Runs":
+        evaluations()
+    elif view == "Compare":
+        compare_view()
+    elif view == "Local load":
+        load_view()
+    else:
+        main, aside = st.columns((2, 1))
+        with main:
+            live_probe()
+        with aside.container(key="latest_run"):
+            latest_run()
 
 
 if __name__ == "__main__":

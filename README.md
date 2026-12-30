@@ -56,6 +56,8 @@ $env:PYTHONDONTWRITEBYTECODE = '1'
 
 ## Using the dashboard
 
+The default view puts the live request form beside the latest saved evaluation. The theme and responsive rules live in [.streamlit/config.toml](.streamlit/config.toml) and [workspace.css](ragprobe/workspace.css). Design references include [Hallmark](https://github.com/nutlope/hallmark), [UI UX Pro Max](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill), and [Unslop](https://github.com/heydamir/unslop).
+
 - **Live probe** shows the request URL, session ID, reply, HTTP status, elapsed time, and rule outcomes. Open the request details to match it to Project 1's API traffic. Project 1 can persist that conversation in MongoDB under the same session ID.
 - **Evaluation runs** provides four persona chats for a smoke test or 40 chats for a full run, using four personas, five tasks, and two repeats. The evaluator gives each chat a fresh session and keeps both turns in that session. Select **Adapt persona follow-ups with Gemini** to generate the second turn from the first reply. If the simulator fails, the result records the error and uses the scripted question.
 - **Request transcript** shows both turns, responses, status codes, and elapsed times. Checks rank failures across personas. Each chat can contribute to more than one failure category.
