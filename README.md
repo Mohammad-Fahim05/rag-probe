@@ -1,6 +1,6 @@
 # rag-probe
 
-rag-probe evaluates a RAG application through HTTP. Adaptive RAG is the first target. Its code, environment, database, and servers are managed separately.
+rag-probe evaluates a RAG application through HTTP. [Adaptive RAG](https://github.com/Mohammad-Fahim05/Adaptive-Rag) is the first target. Its code, environment, database, and servers are managed separately.
 
 ~~~text
 Project 2 browser dashboard (8502)
@@ -23,9 +23,11 @@ Project 1 chat runs on [port 8501](http://127.0.0.1:8501/). Open the [Project 2 
 
 ## Setup
 
-Run these commands in the rag-probe folder with Windows PowerShell and Python 3.12.
+Run these commands in Windows PowerShell with Python 3.12 and uv.
 
 ~~~powershell
+git clone https://github.com/Mohammad-Fahim05/rag-probe.git
+cd rag-probe
 uv venv --python 3.12 venv
 uv pip install --python .\venv\Scripts\python.exe -r pyproject.toml --extra dashboard --extra scoring
 ~~~
@@ -74,3 +76,18 @@ Omit `--no-llm` to enable the Gemini judge and Ragas. The CLI load command accep
 The restored Adaptive RAG API returns the answer in `result.content`. Evidence-related checks need optional metadata from the target. Saved historical reports describe the target and case set used at run time. Compare correctness or Ragas means on matched runs and review the number of scored cases.
 
 The [policy](data/policy.txt) and [test cases](data/cases.jsonl) are fictional evaluation fixtures. Saved runs and local keys are ignored by Git.
+
+## Verified local demo
+
+- The browser dashboard sent `What is 19 times 7?` through the evaluator API to Adaptive RAG. The target returned HTTP `200` and `133` in the observed 4.82-second request.
+- The evaluator health endpoint returned HTTP `200` for all 40 requests in a local load check.
+- The unit suite passed all 21 tests, covering rule checks, evaluation setup, scoring behavior, comparison, loopback load checks, and the evaluator API.
+
+## Implementation history
+
+| Commit | What it added |
+| --- | --- |
+| [58418e7](https://github.com/Mohammad-Fahim05/rag-probe/commit/58418e7) | Python project, fictional policy and cases, and the Adaptive RAG HTTP client with timeout and 429 handling. |
+| [f09c110](https://github.com/Mohammad-Fahim05/rag-probe/commit/f09c110) | Rule checks, baseline runner, JSON and Markdown reports, and isolated follow-up sessions. |
+| [35d2707](https://github.com/Mohammad-Fahim05/rag-probe/commit/35d2707) | Gemini correctness judge, Ragas faithfulness and context recall, and separate scored, skipped, and error counts. |
+| [fa84f5c](https://github.com/Mohammad-Fahim05/rag-probe/commit/fa84f5c) | Standalone FastAPI evaluator and Streamlit dashboard, plus CLI compare and loopback load checks. |
