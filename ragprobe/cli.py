@@ -16,8 +16,9 @@ import yaml
 from ragprobe.checks import CHECK_NAMES, answer_content, check_response
 from ragprobe.client import RagClient
 from ragprobe.report import (
-    compare_runs, format_seconds, read_run, valid_run_name, write_results, write_run,
+    compare_runs, format_seconds, read_run, runs_directory, valid_run_name, write_results, write_run,
 )
+from ragprobe.users import CASES, POLICY, simulated_cases
 
 
 @dataclass
@@ -50,7 +51,7 @@ def request_answer(client: RagClient, question: str, session_id: str) -> QueryRe
     return QueryReply(200, payload, latency, error)
 
 
-def run_case(client: RagClient, case: dict, repeat: int, delay: float) -> dict:
+def run_case(client: RagClient, case: dict, repeat: int, delay: float, simulator=None) -> dict:
     session_id = f"rag-probe-{uuid4()}"
     record = {
         "case_id": case["id"],
@@ -63,6 +64,8 @@ def run_case(client: RagClient, case: dict, repeat: int, delay: float) -> dict:
         "must_not_contain": case.get("must_not_contain", []),
         "setup": [],
     }
+    if "persona" in case:
+        record["persona"] = case["persona"]
     for question in case.get("setup", []):
         setup = request_answer(client, question, session_id)
         record["setup"].append({
@@ -85,7 +88,14 @@ def run_case(client: RagClient, case: dict, repeat: int, delay: float) -> dict:
             }
         sleep(delay)
 
-    reply = request_answer(client, case["question"], session_id)
+    if simulator:
+        question, simulation_error = simulator.follow_up(case, record["setup"])
+        if simulation_error:
+            record["simulation_error"] = simulation_error
+        else:
+            record["question"] = question
+
+    reply = request_answer(client, record["question"], session_id)
     return record | {
         "status_code": reply.status_code,
         "answer": answer_content(reply.payload),
@@ -99,9 +109,9 @@ def run_case(client: RagClient, case: dict, repeat: int, delay: float) -> dict:
 
 
 def load_cases(split: str) -> list[dict]:
-    lines = Path("data/cases.jsonl").read_text(encoding="utf-8").splitlines()
-    cases = [json.loads(line) for line in lines if line.strip()]
-    selected = [case for case in cases if split == "all" or case["split"] == split]
+    if split in {"simulation", "simulation-quick"}:
+        return simulated_cases(quick=split == "simulation-quick")
+    selected = [case for case in CASES if split == "all" or case["split"] == split]
     if not selected:
         raise ValueError(f"No cases for split {split!r}")
     return selected
@@ -111,19 +121,19 @@ def load_config() -> dict:
     return yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
 
 
-def run_baseline(args: argparse.Namespace, judge=None) -> None:
+def run_baseline(args: argparse.Namespace, judge=None, simulator=None) -> None:
     if not valid_run_name(args.name):
         raise ValueError("Use a run name starting with a letter or digit and containing only letters, digits, '.', '-' or '_'")
     config = load_config()
     cases = load_cases(args.split)
-    repeats = config["repeats"]
+    repeats = config["simulation_repeats"] if args.split == "simulation" else config["repeats"]
     delay = config["delay_seconds"]
     if not isinstance(repeats, int) or isinstance(repeats, bool) or repeats < 1:
         raise ValueError("repeats must be a positive integer")
     if not isinstance(delay, (int, float)) or delay < 0:
         raise ValueError("delay_seconds must be non-negative")
 
-    directory = Path("runs") / args.name
+    directory = runs_directory() / args.name
     if directory.exists():
         raise ValueError(f"{directory} already exists; choose a different run name")
     directory.mkdir(parents=True, exist_ok=False)
@@ -135,27 +145,27 @@ def run_baseline(args: argparse.Namespace, judge=None) -> None:
         "repeats": repeats,
         "llm_scoring": "enabled" if judge else "skipped",
         "judge_model": judge.model if judge else None,
+        "simulator_model": simulator.model if simulator else None,
         "upload": None,
         "results": [],
     }
     try:
         with RagClient(config["base_url"], config["timeout_seconds"]) as client:
             if args.upload:
-                document = config["document"]
-                response = client.upload(Path(document["path"]), document["description"])
-                data["upload"] = {"path": document["path"], "status_code": response.status_code}
+                response = client.upload_policy(POLICY, config["document_description"])
+                data["upload"] = {"filename": "policy.txt", "status_code": response.status_code}
                 response.raise_for_status()
                 payload = response.json()
                 if not isinstance(payload, dict) or payload.get("status") is not True:
                     raise ValueError("Document upload did not return status true")
-                print(f"Uploaded {document['path']} (HTTP {response.status_code})", flush=True)
+                print(f"Uploaded bundled policy.txt (HTTP {response.status_code})", flush=True)
                 sleep(delay)
 
             for repeat in range(1, repeats + 1):
                 for case in cases:
                     if data["results"]:
                         sleep(delay)
-                    result = run_case(client, case, repeat, delay)
+                    result = run_case(client, case, repeat, delay, simulator)
                     data["results"].append(result)
                     print(
                         f"{result['case_id']} [{repeat}/{repeats}] "
@@ -200,7 +210,10 @@ def run_baseline(args: argparse.Namespace, judge=None) -> None:
 
 
 def run_with_options(args: argparse.Namespace) -> None:
-    if args.no_llm:
+    simulate = getattr(args, "simulate", False)
+    if simulate and args.split not in {"simulation", "simulation-quick"}:
+        raise ValueError("Gemini follow-ups require a simulation suite")
+    if args.no_llm and not simulate:
         run_baseline(args)
         return
     try:
@@ -208,7 +221,7 @@ def run_with_options(args: argparse.Namespace) -> None:
     except ModuleNotFoundError as exc:
         raise ValueError("Install the scoring extra or use rule checks only") from exc
     with GeminiJudge.from_environment() as judge:
-        run_baseline(args, judge)
+        run_baseline(args, judge if not args.no_llm else None, judge if simulate else None)
 
 
 def load_local(url: str, question: str | None = None) -> dict:
@@ -260,9 +273,10 @@ def create_api():
 
     class RunInput(BaseModel):
         name: str = Field(min_length=1, max_length=80)
-        split: Literal["dev", "holdout", "all"] = "dev"
+        split: Literal["dev", "holdout", "all", "simulation-quick", "simulation"] = "dev"
         upload: bool = False
         no_llm: bool = True
+        simulate: bool = False
 
     @app.get("/")
     def health():
@@ -286,11 +300,12 @@ def create_api():
         config = load_config()
         case = {"id": "live-probe", "split": "dev", "question": question}
         with RagClient(config["base_url"], config["timeout_seconds"]) as client:
-            return run_case(client, case, 1, 0)
+            reply = run_case(client, case, 1, 0)
+        return reply | {"request_url": config["base_url"].rstrip("/") + "/rag/query"}
 
     @app.get("/runs")
     def saved_runs():
-        reports = Path("runs").glob("*/report.md")
+        reports = runs_directory().glob("*/report.md")
         ordered = sorted(reports, key=lambda report: report.stat().st_mtime_ns, reverse=True)
         return [report.parent.name for report in ordered if valid_run_name(report.parent.name)]
 
@@ -304,7 +319,7 @@ def create_api():
     def run_detail(name: str):
         run = find_run(name)
         try:
-            report = (Path("runs") / name / "report.md").read_text(encoding="utf-8")
+            report = (runs_directory() / name / "report.md").read_text(encoding="utf-8")
         except FileNotFoundError as exc:
             raise HTTPException(404, "Evaluation report is still being written") from exc
         return {"run": run, "report": report}
@@ -323,10 +338,12 @@ def create_api():
     def start_run(request: RunInput, background: BackgroundTasks):
         if not valid_run_name(request.name):
             raise HTTPException(422, "Enter a run name using letters, digits, hyphens, dots or underscores")
+        if request.simulate and request.split not in {"simulation", "simulation-quick"}:
+            raise HTTPException(422, "Gemini follow-ups require a simulation suite")
         with lock:
             if any(job["status"] == "running" for job in jobs.values()):
                 raise HTTPException(409, "An evaluation is already running")
-            if (Path("runs") / request.name).exists():
+            if (runs_directory() / request.name).exists():
                 raise HTTPException(409, "A run with this name already exists")
             jobs[request.name] = {"status": "running"}
         background.add_task(finish_run, request)
@@ -361,7 +378,8 @@ def main() -> None:
     run.add_argument("--name", required=True)
     run.add_argument("--upload", action="store_true")
     run.add_argument("--no-llm", action="store_true", help="Skip answer correctness judging")
-    run.add_argument("--split", choices=("dev", "holdout", "all"), default="dev")
+    run.add_argument("--split", choices=("dev", "holdout", "all", "simulation-quick", "simulation"), default="dev")
+    run.add_argument("--simulate", action="store_true", help="Use Gemini to adapt the follow-up in each simulated chat")
     compare = commands.add_parser("compare", help="Compare two saved evaluations")
     compare.add_argument("first")
     compare.add_argument("second")

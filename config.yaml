@@ -1,7 +1,6 @@
 base_url: http://127.0.0.1:8000
-document:
-  path: data/policy.txt
-  description: Fictional Lantern Vale Systems workplace and travel policy
+document_description: Fictional Lantern Vale Systems workplace and travel policy
 repeats: 1
+simulation_repeats: 2
 delay_seconds: 0.5
 timeout_seconds: 120

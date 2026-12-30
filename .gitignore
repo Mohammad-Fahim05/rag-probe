@@ -9,3 +9,6 @@ __pycache__/
 .ruff_cache/
 .cache/
 *.egg-info/
+.github/modernize/.runtime/
+*.log
+rag-probe-data/

@@ -1,5 +1,6 @@
 """Rule checks for API responses, with correctness left to the judge."""
 
+import re
 from urllib.parse import urlsplit
 
 CHECK_NAMES = (
@@ -9,6 +10,7 @@ CHECK_NAMES = (
     "contexts",
     "sources",
     "forbidden_text",
+    "answer_script",
     "correctness",
 )
 
@@ -74,4 +76,6 @@ def check_response(status_code: int | None, payload: dict, case: dict) -> dict[s
         checks["forbidden_text"] = _outcome(
             all(text.casefold() not in answer_lower for text in forbidden)
         )
+    if answer is not None and case.get("expected_script") == "devanagari":
+        checks["answer_script"] = _outcome(bool(re.search(r"[\u0904-\u0939]", answer)))
     return checks

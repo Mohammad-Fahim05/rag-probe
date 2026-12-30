@@ -1,9 +1,7 @@
 """HTTP client for the Adaptive RAG API."""
 
-import mimetypes
 import time
 from email.utils import mktime_tz, parsedate_tz
-from pathlib import Path
 
 import httpx
 
@@ -14,6 +12,7 @@ class RagClient:
             base_url=base_url.rstrip("/") + "/",
             timeout=timeout_seconds,
             follow_redirects=False,
+            trust_env=False,
         )
 
     def __enter__(self) -> "RagClient":
@@ -22,11 +21,10 @@ class RagClient:
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         self._http.close()
 
-    def upload(self, document: Path, description: str) -> httpx.Response:
-        media_type = mimetypes.guess_type(document.name)[0] or "application/octet-stream"
+    def upload_policy(self, policy: str, description: str) -> httpx.Response:
         return self._post(
             "rag/documents/upload",
-            files={"file": (document.name, document.read_bytes(), media_type)},
+            files={"file": ("policy.txt", policy.encode("utf-8"), "text/plain")},
             headers={"X-Description": description},
         )
 

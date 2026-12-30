@@ -9,7 +9,8 @@ import httpx
 
 from ragprobe.checks import check_response
 from ragprobe.cli import create_api, load_local, run_case
-from ragprobe.report import compare_runs, write_run
+from ragprobe.report import compare_runs, failure_rows, runs_directory, write_run
+from ragprobe.users import simulated_cases
 
 
 class CheckResponseTests(unittest.TestCase):
@@ -225,6 +226,39 @@ class CompareAndLoadTests(unittest.TestCase):
         self.assertEqual(len(requests), 40)
 
 
+class SimulationTests(unittest.TestCase):
+    def test_full_and_quick_suite_have_unique_persona_cases(self):
+        full = simulated_cases()
+        quick = simulated_cases(quick=True)
+        self.assertEqual(len(full), len({case["id"] for case in full}))
+        self.assertEqual(len(full), 20)
+        self.assertEqual(len(quick), 4)
+        self.assertEqual(len({case["persona"] for case in quick}), 4)
+
+    def test_simulator_reads_the_setup_reply_and_keeps_the_same_session(self):
+        client = Mock()
+        client.query.return_value = httpx.Response(200, json={"result": {"content": "Reply"}})
+        case = simulated_cases(quick=True)[0]
+        simulator = Mock()
+        simulator.follow_up.return_value = ("What's the daily limit?", None)
+        record = run_case(client, case, 1, 0, simulator)
+        self.assertEqual(record["question"], "What's the daily limit?")
+        self.assertEqual(simulator.follow_up.call_args.args[1][0]["answer"], "Reply")
+        self.assertEqual(client.query.call_args_list[0].args[1], client.query.call_args_list[1].args[1])
+
+    def test_script_and_failure_ranking(self):
+        case = next(case for case in simulated_cases(quick=True) if case["persona"] == "hindi-speaker")
+        payload = {"result": {"content": "USD 45"}}
+        checks = check_response(200, payload, case)
+        failures = failure_rows([{"persona": case["persona"], "checks": checks}])
+        self.assertEqual(failures, [{"check": "answer_script", "chats": 1, "by_persona": {"hindi-speaker": 1}}])
+
+    def test_output_path_cannot_be_in_the_checkout(self):
+        with patch.dict("os.environ", {"RAGPROBE_OUTPUT_DIR": str(Path(__file__).parent / "runs")}):
+            with self.assertRaisesRegex(ValueError, "outside"):
+                runs_directory()
+
+
 @unittest.skipUnless(find_spec("fastapi") is not None, "Dashboard dependencies are optional")
 class EvaluatorAPITests(unittest.TestCase):
     def test_probe_delegates_to_the_http_evaluator(self):
@@ -232,7 +266,8 @@ class EvaluatorAPITests(unittest.TestCase):
 
         with patch("ragprobe.cli.run_case", return_value={"answer": "133"}) as evaluate:
             result = TestClient(create_api()).post("/probe", json={"question": "19 times 7?"})
-        self.assertEqual(result.json(), {"answer": "133"})
+        self.assertEqual(result.json()["answer"], "133")
+        self.assertTrue(result.json()["request_url"].endswith("/rag/query"))
         self.assertEqual(evaluate.call_args.args[1]["question"], "19 times 7?")
 
     def test_background_job_reports_completion(self):

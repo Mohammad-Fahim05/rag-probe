@@ -2,7 +2,9 @@
 
 import json
 import math
+import os
 import re
+from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean, median
 
@@ -26,7 +28,7 @@ def summarize(results: list[dict]) -> dict:
     }
     for result in results:
         for name in CHECK_NAMES:
-            checks[name][result["checks"][name]] += 1
+            checks[name][result["checks"].get(name, "skipped")] += 1
 
     times = sorted(
         result["latency_seconds"]
@@ -52,6 +54,25 @@ def summarize(results: list[dict]) -> dict:
 
 def format_seconds(seconds: float | None) -> str:
     return f"{seconds:.2f} s" if seconds is not None else "skipped"
+
+
+def failure_rows(results: list[dict]) -> list[dict]:
+    by_check = defaultdict(Counter)
+    for result in results:
+        persona = result.get("persona") or "Fixed case"
+        for name, status in result["checks"].items():
+            if status == "failed":
+                by_check[name][persona] += 1
+        if result.get("simulation_error"):
+            by_check["simulator_fallback"][persona] += 1
+        if result.get("error") and not any(status == "failed" for status in result["checks"].values()):
+            by_check["request_error"][persona] += 1
+
+    ranked = sorted(by_check.items(), key=lambda item: (-item[1].total(), item[0]))
+    return [
+        {"check": name, "chats": counts.total(), "by_persona": dict(sorted(counts.items()))}
+        for name, counts in ranked
+    ]
 
 
 def render_report(run: dict, summary: dict) -> str:
@@ -110,6 +131,22 @@ def render_report(run: dict, summary: dict) -> str:
     else:
         lines += ["", "Answer correctness was skipped because LLM scoring was disabled."]
 
+    if any(row.get("persona") for row in run["results"]):
+        mode = run.get("simulator_model") or "scripted"
+        lines += ["", "## Ranked failures", "", f"Follow-up mode — {mode}.", ""]
+        failures = failure_rows(run["results"])
+        if failures:
+            lines += [
+                "| Check | Affected chats | Share of chats | Personas |",
+                "| --- | ---: | ---: | --- |",
+            ]
+            for row in failures:
+                breakdown = ", ".join(f"{name} ({count})" for name, count in row["by_persona"].items())
+                share = row["chats"] / summary["cases"]
+                lines.append(f"| {row['check']} | {row['chats']} | {share:.0%} | {breakdown} |")
+        else:
+            lines.append("No failures were recorded by the checks that ran.")
+
     lines += [
         "",
         "## Individual cases",
@@ -157,10 +194,20 @@ def valid_run_name(name: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", name)) and not name.endswith(".")
 
 
+def runs_directory() -> Path:
+    checkout = Path(__file__).resolve().parents[1]
+    configured = os.getenv("RAGPROBE_OUTPUT_DIR")
+    directory = Path(configured).expanduser() if configured else checkout.parent / "rag-probe-data"
+    directory = directory.resolve()
+    if directory.is_relative_to(checkout):
+        raise ValueError("Choose an output folder outside the rag-probe checkout")
+    return directory
+
+
 def read_run(name: str) -> dict:
     if not valid_run_name(name):
         raise ValueError("Invalid run name")
-    return json.loads((Path("runs") / name / "results.json").read_text(encoding="utf-8"))
+    return json.loads((runs_directory() / name / "results.json").read_text(encoding="utf-8"))
 
 
 def compare_runs(first: dict, second: dict) -> dict:
@@ -197,6 +244,7 @@ def compare_runs(first: dict, second: dict) -> dict:
         cases(first) == cases(second)
         and first.get("base_url") == second.get("base_url")
         and first.get("judge_model") == second.get("judge_model")
+        and first.get("simulator_model") == second.get("simulator_model")
     )
     return {
         "comparable": comparable,
@@ -239,7 +287,18 @@ def run_dashboard() -> None:
         st.warning("Adaptive RAG is currently unreachable")
     left, right = st.columns(2)
     left.link_button("Open Project 1 chat", target_ui)
-    right.link_button("Open evaluator API docs", f"{api_base}/docs")
+    right.link_button("Open Project 1 API docs", f"{target['base_url']}/docs")
+
+    people, agent, results = st.columns(3)
+    with people.container(border=True):
+        st.markdown("**Simulated users**")
+        st.caption("Personas, tasks, and follow-up turns")
+    with agent.container(border=True):
+        st.markdown("**Adaptive RAG**")
+        st.caption("Project 1 answers over HTTP")
+    with results.container(border=True):
+        st.markdown("**Evaluation**")
+        st.caption("Rule checks, judge, and ranked failures")
 
     probe, runs, compare, load = st.tabs(("Live probe", "Evaluation runs", "Compare", "Local load"))
     with probe:
@@ -264,20 +323,35 @@ def run_dashboard() -> None:
             elif reply["answer"]:
                 st.subheader("Project 1 answer")
                 st.text(reply["answer"])
+            with st.expander("Request sent to Project 1"):
+                st.code(f"POST {reply['request_url']}", language=None)
+                st.text(f"Session ID  {reply['session_id']}")
+                st.text(reply["question"])
             st.table([{"Check": name, "Result": outcome} for name, outcome in reply["checks"].items()])
 
     saved = call("GET", "/runs") or []
     with runs:
         with st.form("evaluation-run"):
             name = st.text_input("Run name")
-            split = st.selectbox("Case split", ["dev", "holdout", "all"])
+            suites = {
+                "simulation-quick": "Persona smoke test · 4 chats",
+                "simulation": "Full persona suite · 40 chats",
+                "dev": "Development cases",
+                "holdout": "Holdout cases",
+                "all": "All fixed cases",
+            }
+            split = st.selectbox("Suite", list(suites), format_func=suites.get)
             upload = st.checkbox("Upload test policy and replace Project 1's active document")
             scoring = st.checkbox("Score with Gemini and Ragas")
+            simulate = st.checkbox("Adapt persona follow-ups with Gemini")
             start = st.form_submit_button("Start evaluation")
         if start:
             job = call(
                 "POST", "/runs",
-                json={"name": name.strip(), "split": split, "upload": upload, "no_llm": not scoring},
+                json={
+                    "name": name.strip(), "split": split, "upload": upload,
+                    "no_llm": not scoring, "simulate": simulate,
+                },
             )
             if job:
                 st.session_state["active_run"] = job["name"]
@@ -301,6 +375,24 @@ def run_dashboard() -> None:
             detail = call("GET", f"/runs/{selected}")
             if detail:
                 st.markdown(detail["report"])
+                records = detail["run"]["results"]
+                if records:
+                    record_index = st.selectbox(
+                        "Request transcript", range(len(records)),
+                        format_func=lambda index: (
+                            f"{records[index]['case_id']} · repeat {records[index]['repeat']}"
+                        ),
+                    )
+                    record = records[record_index]
+                    with st.expander("View turns and response", expanded=False):
+                        st.code(f"POST {detail['run']['base_url'].rstrip('/')}/rag/query", language=None)
+                        st.text(f"Session ID  {record['session_id']}")
+                        turns = [*record["setup"], record]
+                        for turn in turns:
+                            st.text(f"User  {turn['question']}")
+                            outcome = turn["answer"] or turn["error"] or "Question skipped"
+                            st.text(f"Project 1  {outcome}")
+                            st.caption(f"HTTP {turn['status_code']} · {format_seconds(turn['latency_seconds'])}")
                 st.download_button(
                     "Download results JSON",
                     json.dumps(detail["run"], indent=2, ensure_ascii=False),
