@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 from pathlib import Path
 from statistics import mean, median
 
@@ -150,3 +151,197 @@ def write_run(directory: Path, run: dict) -> dict:
     summary = summarize(run["results"])
     (directory / "report.md").write_text(render_report(run, summary), encoding="utf-8")
     return summary
+
+
+def valid_run_name(name: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", name)) and not name.endswith(".")
+
+
+def read_run(name: str) -> dict:
+    if not valid_run_name(name):
+        raise ValueError("Invalid run name")
+    return json.loads((Path("runs") / name / "results.json").read_text(encoding="utf-8"))
+
+
+def compare_runs(first: dict, second: dict) -> dict:
+    summaries = [summarize(run["results"]) for run in (first, second)]
+
+    def correctness(summary):
+        check = summary["checks"]["correctness"]
+        total = check["passed"] + check["failed"]
+        return f"{check['passed']}/{total} judged" if total else "skipped"
+
+    def metric(summary, name):
+        result = summary["ragas"][name]
+        if not result["scored"]:
+            return "skipped"
+        return f"{result['mean']:.3f} ({result['scored']} scored)"
+
+    def cases(run):
+        return sorted(
+            (row["case_id"], row["repeat"], row.get("question") or "", row.get("reference") or "")
+            for row in run["results"]
+        )
+
+    rows = [
+        ("Cases", *(summary["cases"] for summary in summaries)),
+        ("HTTP 200", *(summary["http_200"] for summary in summaries)),
+        ("Request errors", *(summary["errors"] for summary in summaries)),
+        ("Median", *(format_seconds(summary["median_seconds"]) for summary in summaries)),
+        ("P95", *(format_seconds(summary["p95_seconds"]) for summary in summaries)),
+        ("Correctness", *(correctness(summary) for summary in summaries)),
+        ("Faithfulness", *(metric(summary, "faithfulness") for summary in summaries)),
+        ("Context recall", *(metric(summary, "context_recall") for summary in summaries)),
+    ]
+    comparable = (
+        cases(first) == cases(second)
+        and first.get("base_url") == second.get("base_url")
+        and first.get("judge_model") == second.get("judge_model")
+    )
+    return {
+        "comparable": comparable,
+        "rows": [{"Metric": name, "Run A": a, "Run B": b} for name, a, b in rows],
+    }
+
+
+def run_dashboard() -> None:
+    import os
+
+    import httpx
+    import streamlit as st
+
+    st.set_page_config(page_title="rag-probe", layout="wide")
+    api_base = os.getenv("RAGPROBE_API_URL", "http://127.0.0.1:8001").rstrip("/")
+    target_ui = os.getenv("RAGPROBE_TARGET_UI", "http://127.0.0.1:8501")
+
+    def call(method, path, timeout=8, **kwargs):
+        try:
+            with httpx.Client(timeout=timeout, trust_env=False) as client:
+                response = client.request(method, f"{api_base}{path}", **kwargs)
+            payload = response.json()
+        except (httpx.HTTPError, ValueError):
+            st.error(f"Could not reach the evaluator API at {api_base}.")
+            return None
+        if not response.is_success:
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+            st.error(detail if isinstance(detail, str) else f"Request rejected (HTTP {response.status_code}).")
+            return None
+        return payload
+
+    st.title("rag-probe")
+    target = call("GET", "/target")
+    if target is None:
+        st.stop()
+    st.caption(f"Project 2 API {api_base}  ·  Project 1 target {target['base_url']}")
+    if target["online"]:
+        st.success("Adaptive RAG is reachable")
+    else:
+        st.warning("Adaptive RAG is currently unreachable")
+    left, right = st.columns(2)
+    left.link_button("Open Project 1 chat", target_ui)
+    right.link_button("Open evaluator API docs", f"{api_base}/docs")
+
+    probe, runs, compare, load = st.tabs(("Live probe", "Evaluation runs", "Compare", "Local load"))
+    with probe:
+        with st.form("live-probe"):
+            question = st.text_input("Question for Adaptive RAG", max_chars=2000)
+            submitted = st.form_submit_button("Send to Project 1")
+        if submitted:
+            if question.strip():
+                with st.spinner("Waiting for Adaptive RAG..."):
+                    st.session_state["probe_reply"] = call(
+                        "POST", "/probe", timeout=170, json={"question": question.strip()}
+                    )
+            else:
+                st.warning("Enter a question.")
+        if reply := st.session_state.get("probe_reply"):
+            status, latency, route = st.columns(3)
+            status.metric("Target HTTP status", reply["status_code"] or "Unavailable")
+            latency.metric("Latency", format_seconds(reply["latency_seconds"]))
+            route.metric("Reported route", reply["route"] or "Skipped")
+            if reply["error"]:
+                st.error(reply["error"])
+            elif reply["answer"]:
+                st.subheader("Project 1 answer")
+                st.text(reply["answer"])
+            st.table([{"Check": name, "Result": outcome} for name, outcome in reply["checks"].items()])
+
+    saved = call("GET", "/runs") or []
+    with runs:
+        with st.form("evaluation-run"):
+            name = st.text_input("Run name")
+            split = st.selectbox("Case split", ["dev", "holdout", "all"])
+            upload = st.checkbox("Upload test policy and replace Project 1's active document")
+            scoring = st.checkbox("Score with Gemini and Ragas")
+            start = st.form_submit_button("Start evaluation")
+        if start:
+            job = call(
+                "POST", "/runs",
+                json={"name": name.strip(), "split": split, "upload": upload, "no_llm": not scoring},
+            )
+            if job:
+                st.session_state["active_run"] = job["name"]
+
+        @st.fragment(run_every=3)
+        def watch_run():
+            if active := st.session_state.get("active_run"):
+                job = call("GET", f"/jobs/{active}")
+                if job and job["status"] == "running":
+                    st.info(f"Evaluation {active} is running.")
+                elif job and job["status"] == "failed":
+                    st.error(job["error"])
+                elif job:
+                    st.session_state.pop("active_run", None)
+                    st.rerun()
+
+        watch_run()
+        if saved:
+            st.caption("Saved runs reflect the version of Project 1 tested at the time.")
+            selected = st.selectbox("Saved evaluation", saved)
+            detail = call("GET", f"/runs/{selected}")
+            if detail:
+                st.markdown(detail["report"])
+                st.download_button(
+                    "Download results JSON",
+                    json.dumps(detail["run"], indent=2, ensure_ascii=False),
+                    file_name=f"{selected}.json",
+                    mime="application/json",
+                )
+        else:
+            st.info("Saved evaluations will appear here.")
+
+    with compare:
+        if len(saved) < 2:
+            st.info("Save two evaluations to compare them.")
+        else:
+            with st.form("compare"):
+                first = st.selectbox("Run A", saved, index=1)
+                second = st.selectbox("Run B", saved, index=0)
+                submitted = st.form_submit_button("Compare runs")
+            if submitted:
+                st.session_state["comparison"] = call(
+                    "GET", "/compare", params={"first": first, "second": second}
+                )
+            if comparison := st.session_state.get("comparison"):
+                st.caption(f"{comparison['first']} → {comparison['second']}")
+                if not comparison["comparable"]:
+                    st.warning("The case set, target, or judge differs between these runs.")
+                st.table(comparison["rows"])
+
+    with load:
+        with st.form("local-load"):
+            health = st.selectbox("Health endpoint", ["Evaluator", "Project 1"])
+            submitted = st.form_submit_button("Send 40 local health requests")
+        if submitted:
+            with st.spinner("Sending requests..."):
+                st.session_state["load_result"] = call(
+                    "POST", "/load", timeout=220, params={"target": health}
+                )
+        if result := st.session_state.get("load_result"):
+            st.caption(result["url"])
+            st.table([{"Outcome": status, "Count": count} for status, count in result["counts"].items()])
+            st.write(result["rate_limit"])
+
+
+if __name__ == "__main__":
+    run_dashboard()

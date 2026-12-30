@@ -8,8 +8,8 @@ from unittest.mock import Mock, patch
 import httpx
 
 from ragprobe.checks import check_response
-from ragprobe.cli import run_case
-from ragprobe.report import write_run
+from ragprobe.cli import create_api, load_local, run_case
+from ragprobe.report import compare_runs, write_run
 
 
 class CheckResponseTests(unittest.TestCase):
@@ -192,6 +192,58 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(self.record["judge"]["status"], "error")
         self.assertEqual(self.record["ragas"]["faithfulness"]["status"], "skipped")
         self.assertEqual(self.record["ragas"]["context_recall"]["status"], "scored")
+
+class CompareAndLoadTests(unittest.TestCase):
+    def test_comparison_checks_case_set_and_keeps_unscored_metrics_skipped(self):
+        client = Mock()
+        client.query.return_value = httpx.Response(200, json={"result": {"content": "Reply"}})
+        case = {"id": "sample", "split": "dev", "question": "First?"}
+        first = {"base_url": "http://127.0.0.1:8000", "results": [run_case(client, case, 1, 0)]}
+        second = {"base_url": first["base_url"], "results": [run_case(client, case, 2, 0)]}
+        comparison = compare_runs(first, second)
+        self.assertFalse(comparison["comparable"])
+        correctness = next(row for row in comparison["rows"] if row["Metric"] == "Correctness")
+        self.assertEqual(correctness["Run A"], "skipped")
+        self.assertTrue(compare_runs(first, first)["comparable"])
+
+    def test_load_rejects_non_loopback_urls(self):
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            load_local("https://example.com/")
+
+    def test_load_counts_forty_requests_without_retrying_rate_limits(self):
+        requests = []
+
+        def handle(request):
+            requests.append(request)
+            return httpx.Response(429 if len(requests) == 40 else 200)
+
+        transport = httpx.MockTransport(handle)
+        with patch("ragprobe.cli.httpx.Client", return_value=httpx.Client(transport=transport)):
+            result = load_local("http://localhost:8000/")
+        self.assertEqual(result["counts"], {"200": 39, "429": 1})
+        self.assertEqual({request.url.host for request in requests}, {"127.0.0.1"})
+        self.assertEqual(len(requests), 40)
+
+
+@unittest.skipUnless(find_spec("fastapi") is not None, "Dashboard dependencies are optional")
+class EvaluatorAPITests(unittest.TestCase):
+    def test_probe_delegates_to_the_http_evaluator(self):
+        from fastapi.testclient import TestClient
+
+        with patch("ragprobe.cli.run_case", return_value={"answer": "133"}) as evaluate:
+            result = TestClient(create_api()).post("/probe", json={"question": "19 times 7?"})
+        self.assertEqual(result.json(), {"answer": "133"})
+        self.assertEqual(evaluate.call_args.args[1]["question"], "19 times 7?")
+
+    def test_background_job_reports_completion(self):
+        from fastapi.testclient import TestClient
+
+        with TestClient(create_api()) as client, patch("ragprobe.cli.run_with_options") as run:
+            response = client.post("/runs", json={"name": "test-dashboard-job", "split": "holdout"})
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(client.get("/jobs/test-dashboard-job").json()["status"], "completed")
+        self.assertTrue(run.call_args.args[0].no_llm)
+
 
 if __name__ == "__main__":
     unittest.main()

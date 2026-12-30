@@ -2,10 +2,12 @@
 
 import argparse
 import json
-import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from time import perf_counter, sleep
+from typing import Literal
 from uuid import uuid4
 
 import httpx
@@ -13,7 +15,9 @@ import yaml
 
 from ragprobe.checks import CHECK_NAMES, answer_content, check_response
 from ragprobe.client import RagClient
-from ragprobe.report import format_seconds, write_results, write_run
+from ragprobe.report import (
+    compare_runs, format_seconds, read_run, valid_run_name, write_results, write_run,
+)
 
 
 @dataclass
@@ -103,8 +107,14 @@ def load_cases(split: str) -> list[dict]:
     return selected
 
 
+def load_config() -> dict:
+    return yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
+
+
 def run_baseline(args: argparse.Namespace, judge=None) -> None:
-    config = yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
+    if not valid_run_name(args.name):
+        raise ValueError("Use a run name starting with a letter or digit and containing only letters, digits, '.', '-' or '_'")
+    config = load_config()
     cases = load_cases(args.split)
     repeats = config["repeats"]
     delay = config["delay_seconds"]
@@ -189,6 +199,161 @@ def run_baseline(args: argparse.Namespace, judge=None) -> None:
     print(f"Saved {directory / 'report.md'}")
 
 
+def run_with_options(args: argparse.Namespace) -> None:
+    if args.no_llm:
+        run_baseline(args)
+        return
+    try:
+        from ragprobe.judge import GeminiJudge
+    except ModuleNotFoundError as exc:
+        raise ValueError("Install the scoring extra or use rule checks only") from exc
+    with GeminiJudge.from_environment() as judge:
+        run_baseline(args, judge)
+
+
+def load_local(url: str, question: str | None = None) -> dict:
+    try:
+        target = httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        raise ValueError("Invalid load-check URL") from exc
+    if (
+        target.scheme not in {"http", "https"}
+        or target.host not in {"localhost", "127.0.0.1", "::1"}
+        or target.username or target.password
+    ):
+        raise ValueError("Load checks require an HTTP(S) loopback URL")
+    if target.host == "localhost":
+        target = target.copy_with(host="127.0.0.1")
+
+    counts = Counter()
+    with httpx.Client(
+        timeout=120 if question else 5, trust_env=False, follow_redirects=False
+    ) as client:
+        for _ in range(40):
+            try:
+                if question:
+                    response = client.post(
+                        target, json={"query": question, "session_id": f"rag-probe-load-{uuid4()}"}
+                    )
+                else:
+                    response = client.get(target)
+                counts[str(response.status_code)] += 1
+            except httpx.RequestError as exc:
+                counts[type(exc).__name__] += 1
+    return {
+        "url": str(target),
+        "counts": dict(sorted(counts.items())),
+        "rate_limit": "HTTP 429 observed." if counts["429"] else "No rate limit was observed in these 40 requests.",
+    }
+
+
+def create_api():
+    from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+    from pydantic import BaseModel, Field
+
+    app = FastAPI(title="rag-probe Evaluator API")
+    jobs = {}
+    lock = Lock()
+
+    class ProbeInput(BaseModel):
+        question: str = Field(min_length=1, max_length=2000)
+
+    class RunInput(BaseModel):
+        name: str = Field(min_length=1, max_length=80)
+        split: Literal["dev", "holdout", "all"] = "dev"
+        upload: bool = False
+        no_llm: bool = True
+
+    @app.get("/")
+    def health():
+        return {"status": "ok", "service": "rag-probe"}
+
+    @app.get("/target")
+    def target_status():
+        url = load_config()["base_url"].rstrip("/")
+        try:
+            with httpx.Client(timeout=3, trust_env=False) as client:
+                online = client.get(f"{url}/").is_success
+        except httpx.RequestError:
+            online = False
+        return {"base_url": url, "online": online}
+
+    @app.post("/probe")
+    def probe(request: ProbeInput):
+        question = request.question.strip()
+        if not question:
+            raise HTTPException(422, "Enter a question")
+        config = load_config()
+        case = {"id": "live-probe", "split": "dev", "question": question}
+        with RagClient(config["base_url"], config["timeout_seconds"]) as client:
+            return run_case(client, case, 1, 0)
+
+    @app.get("/runs")
+    def saved_runs():
+        reports = Path("runs").glob("*/report.md")
+        ordered = sorted(reports, key=lambda report: report.stat().st_mtime_ns, reverse=True)
+        return [report.parent.name for report in ordered if valid_run_name(report.parent.name)]
+
+    def find_run(name: str):
+        try:
+            return read_run(name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(404, "Evaluation not found") from exc
+
+    @app.get("/runs/{name}")
+    def run_detail(name: str):
+        run = find_run(name)
+        try:
+            report = (Path("runs") / name / "report.md").read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Evaluation report is still being written") from exc
+        return {"run": run, "report": report}
+
+    def finish_run(request):
+        try:
+            run_with_options(argparse.Namespace(**request.model_dump()))
+            result = {"status": "completed"}
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            result = {"status": "failed", "error": f"Evaluation failed. {detail}"}
+        with lock:
+            jobs[request.name] = result
+
+    @app.post("/runs", status_code=202)
+    def start_run(request: RunInput, background: BackgroundTasks):
+        if not valid_run_name(request.name):
+            raise HTTPException(422, "Enter a run name using letters, digits, hyphens, dots or underscores")
+        with lock:
+            if any(job["status"] == "running" for job in jobs.values()):
+                raise HTTPException(409, "An evaluation is already running")
+            if (Path("runs") / request.name).exists():
+                raise HTTPException(409, "A run with this name already exists")
+            jobs[request.name] = {"status": "running"}
+        background.add_task(finish_run, request)
+        return {"name": request.name, "status": "running"}
+
+    @app.get("/jobs/{name}")
+    def job_status(name: str):
+        with lock:
+            if name not in jobs:
+                raise HTTPException(404, "Evaluation job not found")
+            return jobs[name]
+
+    @app.get("/compare")
+    def compare(first: str, second: str):
+        return {"first": first, "second": second, **compare_runs(find_run(first), find_run(second))}
+
+    @app.post("/load")
+    def load_health(target: Literal["Evaluator", "Project 1"], request: Request):
+        url = str(request.base_url) if target == "Evaluator" else load_config()["base_url"]
+        try:
+            return load_local(url.rstrip("/") + "/")
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    return app
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -197,20 +362,26 @@ def main() -> None:
     run.add_argument("--upload", action="store_true")
     run.add_argument("--no-llm", action="store_true", help="Skip answer correctness judging")
     run.add_argument("--split", choices=("dev", "holdout", "all"), default="dev")
+    compare = commands.add_parser("compare", help="Compare two saved evaluations")
+    compare.add_argument("first")
+    compare.add_argument("second")
+    load = commands.add_parser("load", help="Send 40 requests to a loopback URL")
+    load.add_argument("--url", required=True)
+    load.add_argument("--question", help="Send this question in each POST instead of GET")
     args = parser.parse_args()
 
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.name):
-        parser.error("run name must start with a letter or digit and use only letters, digits, '.', '-' or '_'")
     try:
-        if args.no_llm:
-            run_baseline(args)
+        if args.command == "run":
+            run_with_options(args)
+        elif args.command == "compare":
+            comparison = compare_runs(read_run(args.first), read_run(args.second))
+            if not comparison["comparable"]:
+                print("The case set, target, or judge differs between these runs.")
+            print(f"{'Metric':<18} {args.first:<20} {args.second}")
+            for row in comparison["rows"]:
+                print(f"{row['Metric']:<18} {row['Run A']!s:<20} {row['Run B']}")
         else:
-            try:
-                from ragprobe.judge import GeminiJudge
-            except ModuleNotFoundError as exc:
-                raise ValueError("Install the scoring extra or use --no-llm") from exc
-            with GeminiJudge.from_environment() as judge:
-                run_baseline(args, judge)
+            print(json.dumps(load_local(args.url, args.question), indent=2))
     except (OSError, TypeError, KeyError, ValueError, yaml.YAMLError, httpx.HTTPError) as exc:
         parser.exit(1, f"run failed: {exc}\n")
 
