@@ -13,7 +13,7 @@ import yaml
 
 from ragprobe.checks import CHECK_NAMES, answer_content, check_response
 from ragprobe.client import RagClient
-from ragprobe.report import format_seconds, write_run
+from ragprobe.report import format_seconds, write_results, write_run
 
 
 @dataclass
@@ -103,7 +103,7 @@ def load_cases(split: str) -> list[dict]:
     return selected
 
 
-def run_baseline(args: argparse.Namespace) -> None:
+def run_baseline(args: argparse.Namespace, judge=None) -> None:
     config = yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
     cases = load_cases(args.split)
     repeats = config["repeats"]
@@ -123,7 +123,8 @@ def run_baseline(args: argparse.Namespace) -> None:
         "base_url": config["base_url"],
         "split": args.split,
         "repeats": repeats,
-        "llm_scoring": "skipped",
+        "llm_scoring": "enabled" if judge else "skipped",
+        "judge_model": judge.model if judge else None,
         "upload": None,
         "results": [],
     }
@@ -151,6 +152,17 @@ def run_baseline(args: argparse.Namespace) -> None:
                         f"HTTP {result['status_code']} · {format_seconds(result['latency_seconds'])}",
                         flush=True,
                     )
+        if judge:
+            write_results(directory, data)
+            print("Saved raw responses. Starting Gemini and Ragas scoring.", flush=True)
+            for result in data["results"]:
+                judge.score(result)
+                print(
+                    f"{result['case_id']} scoring: correctness={result['checks']['correctness']}, "
+                    f"faithfulness={result['ragas']['faithfulness']['status']}, "
+                    f"context_recall={result['ragas']['context_recall']['status']}",
+                    flush=True,
+                )
     except (OSError, ValueError, httpx.HTTPError) as exc:
         data["error"] = str(exc)
         raise
@@ -159,9 +171,18 @@ def run_baseline(args: argparse.Namespace) -> None:
 
     print(
         f"{summary['cases']} cases, {summary['http_200']} HTTP 200, "
-        f"{summary['errors']} errors. Correctness skipped.",
+        f"{summary['errors']} request or response errors.",
         flush=True,
     )
+    if judge:
+        correctness = summary["checks"]["correctness"]
+        print(
+            f"Correctness: {correctness['passed']} passed, {correctness['failed']} failed, "
+            f"{correctness['skipped']} skipped, {summary['judge_errors']} judge errors.",
+            flush=True,
+        )
+    else:
+        print("Correctness skipped.", flush=True)
     for name in ("route", "contexts", "sources"):
         print(f"{name}: {summary['checks'][name]['skipped']} skipped", flush=True)
     print(f"Saved {directory / 'results.json'}")
@@ -171,7 +192,7 @@ def run_baseline(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("run", help="Run and report a rule-only baseline")
+    run = commands.add_parser("run", help="Run and report a baseline")
     run.add_argument("--name", required=True)
     run.add_argument("--upload", action="store_true")
     run.add_argument("--no-llm", action="store_true", help="Skip answer correctness judging")
@@ -180,10 +201,16 @@ def main() -> None:
 
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.name):
         parser.error("run name must start with a letter or digit and use only letters, digits, '.', '-' or '_'")
-    if not args.no_llm:
-        parser.error("use --no-llm for this rule-only version")
     try:
-        run_baseline(args)
+        if args.no_llm:
+            run_baseline(args)
+        else:
+            try:
+                from ragprobe.judge import GeminiJudge
+            except ModuleNotFoundError as exc:
+                raise ValueError("Install the scoring extra or use --no-llm") from exc
+            with GeminiJudge.from_environment() as judge:
+                run_baseline(args, judge)
     except (OSError, TypeError, KeyError, ValueError, yaml.YAMLError, httpx.HTTPError) as exc:
         parser.exit(1, f"run failed: {exc}\n")
 

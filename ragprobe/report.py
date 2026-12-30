@@ -3,9 +3,20 @@
 import json
 import math
 from pathlib import Path
-from statistics import median
+from statistics import mean, median
 
 from ragprobe.checks import CHECK_NAMES
+
+
+def _ragas_summary(results: list[dict], name: str) -> dict:
+    outcomes = [row.get("ragas", {}).get(name, {"status": "skipped"}) for row in results]
+    values = [row["score"] for row in outcomes if row["status"] == "scored"]
+    return {
+        "mean": mean(values) if values else None,
+        "scored": len(values),
+        "skipped": sum(row["status"] == "skipped" for row in outcomes),
+        "errors": sum(row["status"] == "error" for row in outcomes),
+    }
 
 
 def summarize(results: list[dict]) -> dict:
@@ -28,6 +39,13 @@ def summarize(results: list[dict]) -> dict:
         "median_seconds": median(times) if times else None,
         "p95_seconds": times[math.ceil(0.95 * len(times)) - 1] if times else None,
         "checks": checks,
+        "judge_errors": sum(
+            result.get("judge", {}).get("status") == "error" for result in results
+        ),
+        "ragas": {
+            name: _ragas_summary(results, name)
+            for name in ("faithfulness", "context_recall")
+        },
     }
 
 
@@ -49,7 +67,6 @@ def render_report(run: dict, summary: dict) -> str:
         "",
         "Latency covers each final question, including retries and retry waits. Setup calls are recorded separately in `results.json`.",
         "",
-        "Answer correctness was skipped because LLM scoring was disabled.",
         "Answer format checks only that `result.content` is non-empty text. "
         "Contexts and sources checks validate returned fields. Missing optional fields are skipped.",
         "",
@@ -58,8 +75,39 @@ def render_report(run: dict, summary: dict) -> str:
         "| Check | Passed | Failed | Skipped |",
         "| --- | ---: | ---: | ---: |",
     ]
+    if recovery := run.get("recovery"):
+        rerun = ", ".join(recovery["target_cases"]) or "none"
+        rescored = ", ".join(recovery["scoring_cases"]) or "none"
+        lines[2:2] = [
+            "",
+            f"Recovery of previously recorded run `{recovery['original_run']}`.",
+            f"Target cases rerun — {rerun}. Cases sent back to scoring — {rescored}.",
+        ]
+
     for name, counts in summary["checks"].items():
         lines.append(f"| {name} | {counts['passed']} | {counts['failed']} | {counts['skipped']} |")
+
+    if run.get("judge_model"):
+        model = run["judge_model"]
+        correctness = summary["checks"]["correctness"]
+        scored = correctness["passed"] + correctness["failed"]
+        lines += [
+            "",
+            "## Model scoring",
+            "",
+            f"Gemini judge `{model}` rated {correctness['passed']} of {scored} judged answers correct.",
+            f"Correctness skipped — {correctness['skipped']}. Judge errors — {summary['judge_errors']}.",
+            "",
+            "| Ragas metric | Mean | Scored | Skipped | Errors |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ]
+        for name, metric in summary["ragas"].items():
+            value = f"{metric['mean']:.3f}" if metric["mean"] is not None else "skipped"
+            lines.append(
+                f"| {name} | {value} | {metric['scored']} | {metric['skipped']} | {metric['errors']} |"
+            )
+    else:
+        lines += ["", "Answer correctness was skipped because LLM scoring was disabled."]
 
     lines += [
         "",
@@ -90,11 +138,15 @@ def render_report(run: dict, summary: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_run(directory: Path, run: dict) -> dict:
+def write_results(directory: Path, run: dict) -> None:
     (directory / "results.json").write_text(
         json.dumps(run, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+
+
+def write_run(directory: Path, run: dict) -> dict:
+    write_results(directory, run)
     summary = summarize(run["results"])
     (directory / "report.md").write_text(render_report(run, summary), encoding="utf-8")
     return summary
