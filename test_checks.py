@@ -1,5 +1,6 @@
 import json
 from importlib.util import find_spec
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -155,6 +156,68 @@ class JudgeTests(unittest.TestCase):
         self.parse.assert_called_once()
         self.faithfulness.assert_called_once()
         self.recall.assert_called_once()
+
+    def test_score_command_checkpoints_and_resumes_without_target_calls(self):
+        from openai import RateLimitError
+
+        client = Mock()
+        client.query.return_value = httpx.Response(200, json={"result": {"content": "USD 45"}})
+        case = {"id": "case", "split": "dev", "question": "Amount?", "reference": "USD 45"}
+        record = run_case(client, case, 1, 0)
+        record["contexts"] = ["The amount is USD 45."]
+        run = {
+            "name": "baseline", "split": "dev", "repeats": 1, "base_url": "http://127.0.0.1:8000",
+            "judge_model": "test-model", "results": [record],
+        }
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "baseline"
+            directory.mkdir()
+            write_run(directory, run)
+            result_path = directory / "results.json"
+
+            def check_faithfulness(**kwargs):
+                row = json.loads(result_path.read_text(encoding="utf-8"))["results"][0]
+                self.assertEqual(row["judge"]["status"], "scored")
+                return Mock(value=1.0)
+
+            def daily_limit(**kwargs):
+                row = json.loads(result_path.read_text(encoding="utf-8"))["results"][0]
+                self.assertEqual(row["ragas"]["faithfulness"]["score"], 1.0)
+                request = httpx.Request("POST", "https://example.test/gemini")
+                raise RateLimitError(
+                    "GenerateRequestsPerDayPerProjectPerModel",
+                    response=httpx.Response(429, request=request), body=None,
+                )
+
+            self.faithfulness.side_effect = check_faithfulness
+            self.recall.side_effect = daily_limit
+            from ragprobe.cli import main
+            with patch.dict("os.environ", {"RAGPROBE_OUTPUT_DIR": tempdir}), patch.object(
+                sys, "argv", ["ragprobe", "score", "baseline"],
+            ), patch("ragprobe.judge.GeminiJudge.from_environment", return_value=self.judge), patch(
+                "ragprobe.cli.RagClient",
+            ) as target:
+                main()
+                paused = json.loads(result_path.read_text(encoding="utf-8"))
+                self.assertIn("daily quota", paused["scoring_pause"])
+                self.assertNotIn("context_recall", paused["results"][0]["ragas"])
+                self.assertIn("daily quota", (directory / "report.md").read_text(encoding="utf-8"))
+                self.recall.side_effect = None
+                main()
+                target.assert_not_called()
+
+            completed = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertNotIn("scoring_pause", completed)
+            self.assertEqual(completed["results"][0]["ragas"]["context_recall"]["score"], 0.5)
+            self.parse.assert_called_once()
+            self.faithfulness.assert_called_once()
+            self.assertEqual(self.recall.call_count, 2)
+
+    def test_daily_http_response_disables_sdk_retry(self):
+        response = httpx.Response(429, json={"quotaId": "GenerateRequestsPerDayPerProjectPerModel"})
+        self.judge._observe_rate_limit(response)
+        self.assertTrue(self.judge._daily_limit_hit)
+        self.assertEqual(response.headers["x-should-retry"], "false")
 
     def test_quota_response_keeps_provider_backoff_or_supplies_a_fallback(self):
         from ragprobe.judge import _honor_rate_limit

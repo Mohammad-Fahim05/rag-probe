@@ -16,7 +16,7 @@ import yaml
 from ragprobe.checks import CHECK_NAMES, answer_content, check_response
 from ragprobe.client import RagClient
 from ragprobe.report import (
-    compare_runs, format_seconds, read_run, runs_directory, valid_run_name, write_results, write_run,
+    compare_runs, format_seconds, lock_scoring, read_run, runs_directory, valid_run_name, write_results, write_run,
 )
 from ragprobe.users import CASES, POLICY, simulated_cases
 
@@ -149,45 +149,37 @@ def run_baseline(args: argparse.Namespace, judge=None, simulator=None) -> None:
         "upload": None,
         "results": [],
     }
-    try:
-        with RagClient(config["base_url"], config["timeout_seconds"]) as client:
-            if args.upload:
-                response = client.upload_policy(POLICY, config["document_description"])
-                data["upload"] = {"filename": "policy.txt", "status_code": response.status_code}
-                response.raise_for_status()
-                payload = response.json()
-                if not isinstance(payload, dict) or payload.get("status") is not True:
-                    raise ValueError("Document upload did not return status true")
-                print(f"Uploaded bundled policy.txt (HTTP {response.status_code})", flush=True)
-                sleep(delay)
+    with lock_scoring(directory):
+        try:
+            with RagClient(config["base_url"], config["timeout_seconds"]) as client:
+                if args.upload:
+                    response = client.upload_policy(POLICY, config["document_description"])
+                    data["upload"] = {"filename": "policy.txt", "status_code": response.status_code}
+                    response.raise_for_status()
+                    payload = response.json()
+                    if not isinstance(payload, dict) or payload.get("status") is not True:
+                        raise ValueError("Document upload did not return status true")
+                    print(f"Uploaded bundled policy.txt (HTTP {response.status_code})", flush=True)
+                    sleep(delay)
 
-            for repeat in range(1, repeats + 1):
-                for case in cases:
-                    if data["results"]:
-                        sleep(delay)
-                    result = run_case(client, case, repeat, delay, simulator)
-                    data["results"].append(result)
-                    print(
-                        f"{result['case_id']} [{repeat}/{repeats}] "
-                        f"HTTP {result['status_code']} · {format_seconds(result['latency_seconds'])}",
-                        flush=True,
-                    )
-        if judge:
-            write_results(directory, data)
-            print("Saved raw responses. Starting Gemini and Ragas scoring.", flush=True)
-            for result in data["results"]:
-                judge.score(result)
-                print(
-                    f"{result['case_id']} scoring: correctness={result['checks']['correctness']}, "
-                    f"faithfulness={result['ragas']['faithfulness']['status']}, "
-                    f"context_recall={result['ragas']['context_recall']['status']}",
-                    flush=True,
-                )
-    except (OSError, ValueError, httpx.HTTPError) as exc:
-        data["error"] = str(exc)
-        raise
-    finally:
-        summary = write_run(directory, data)
+                for repeat in range(1, repeats + 1):
+                    for case in cases:
+                        if data["results"]:
+                            sleep(delay)
+                        result = run_case(client, case, repeat, delay, simulator)
+                        data["results"].append(result)
+                        print(
+                            f"{result['case_id']} [{repeat}/{repeats}] "
+                            f"HTTP {result['status_code']} · {format_seconds(result['latency_seconds'])}",
+                            flush=True,
+                        )
+            if judge:
+                score_run(directory, data, judge)
+        except (OSError, ValueError, httpx.HTTPError) as exc:
+            data["error"] = str(exc)
+            raise
+        finally:
+            summary = write_run(directory, data)
 
     print(
         f"{summary['cases']} cases, {summary['http_200']} HTTP 200, "
@@ -207,6 +199,48 @@ def run_baseline(args: argparse.Namespace, judge=None, simulator=None) -> None:
         print(f"{name}: {summary['checks'][name]['skipped']} skipped", flush=True)
     print(f"Saved {directory / 'results.json'}")
     print(f"Saved {directory / 'report.md'}")
+
+
+def score_run(directory: Path, data: dict, judge) -> None:
+    from ragprobe.judge import DailyQuotaExceeded
+
+    def checkpoint() -> None:
+        write_results(directory, data)
+
+    data["judge_model"] = judge.model
+    data["llm_scoring"] = "enabled"
+    data.pop("scoring_pause", None)
+    checkpoint()
+    print("Saved responses. Starting Gemini and Ragas scoring.", flush=True)
+    for result in data["results"]:
+        try:
+            judge.score(result, checkpoint=checkpoint)
+        except DailyQuotaExceeded as error:
+            data["scoring_pause"] = str(error)
+            print(error, flush=True)
+            return
+        print(
+            f"{result['case_id']} scoring: correctness={result['checks']['correctness']}, "
+            f"faithfulness={result['ragas']['faithfulness']['status']}, "
+            f"context_recall={result['ragas']['context_recall']['status']}",
+            flush=True,
+        )
+
+
+def score_saved_run(name: str) -> None:
+    from ragprobe.judge import GeminiJudge
+
+    if not valid_run_name(name):
+        raise ValueError("Invalid run name")
+    directory = runs_directory() / name
+    with lock_scoring(directory):
+        data = read_run(name)
+        with GeminiJudge.from_environment(model=data.get("judge_model")) as judge:
+            try:
+                score_run(directory, data, judge)
+            finally:
+                write_run(directory, data)
+    print(f"Saved {directory / 'report.md'}", flush=True)
 
 
 def run_with_options(args: argparse.Namespace) -> None:
@@ -380,6 +414,8 @@ def main() -> None:
     run.add_argument("--no-llm", action="store_true", help="Skip answer correctness judging")
     run.add_argument("--split", choices=("dev", "holdout", "all", "simulation-quick", "simulation"), default="dev")
     run.add_argument("--simulate", action="store_true", help="Use Gemini to adapt the follow-up in each simulated chat")
+    score = commands.add_parser("score", help="Resume scoring a saved run without sending target requests")
+    score.add_argument("name")
     compare = commands.add_parser("compare", help="Compare two saved evaluations")
     compare.add_argument("first")
     compare.add_argument("second")
@@ -391,6 +427,8 @@ def main() -> None:
     try:
         if args.command == "run":
             run_with_options(args)
+        elif args.command == "score":
+            score_saved_run(args.name)
         elif args.command == "compare":
             comparison = compare_runs(read_run(args.first), read_run(args.second))
             if not comparison["comparable"]:

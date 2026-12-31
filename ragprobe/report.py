@@ -5,9 +5,11 @@ import math
 import os
 import re
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from html import escape
 from pathlib import Path
 from statistics import mean, median
+from tempfile import NamedTemporaryFile
 
 from ragprobe.checks import CHECK_NAMES
 
@@ -164,6 +166,8 @@ def render_report(run: dict, summary: dict) -> str:
             f"{outcomes['contexts']} | {outcomes['sources']} | {outcomes['correctness']} |"
         )
 
+    if run.get("scoring_pause"):
+        lines += ["", run["scoring_pause"]]
     if run.get("error"):
         lines += ["", f"Run error — {run['error']}"]
 
@@ -177,11 +181,35 @@ def render_report(run: dict, summary: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+@contextmanager
+def lock_scoring(directory: Path):
+    with (directory / ".run.lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ValueError(f"Run already in use: {directory.name}") from error
+        yield
+
+
 def write_results(directory: Path, run: dict) -> None:
-    (directory / "results.json").write_text(
-        json.dumps(run, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    with NamedTemporaryFile("w", dir=directory, encoding="utf-8", delete=False) as file:
+        pending = Path(file.name)
+        try:
+            json.dump(run, file, indent=2, ensure_ascii=False)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+            file.close()
+            pending.replace(directory / "results.json")
+        finally:
+            file.close()
+            pending.unlink(missing_ok=True)
 
 
 def write_run(directory: Path, run: dict) -> dict:

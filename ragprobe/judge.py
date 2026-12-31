@@ -3,12 +3,22 @@
 import json
 import math
 import os
+from collections.abc import Callable
 
 import httpx
 import instructor
 from dotenv import load_dotenv
 from openai import DefaultHttpxClient, OpenAI
 from pydantic import BaseModel
+
+
+class DailyQuotaExceeded(Exception):
+    """The current Gemini model has exhausted its daily quota."""
+
+
+def _daily_quota(detail: str) -> bool:
+    normalized = "".join(char for char in detail.lower() if char.isalnum())
+    return "perday" in normalized or "daily" in normalized
 
 
 class Verdict(BaseModel):
@@ -44,12 +54,13 @@ class GeminiJudge:
         from ragas.metrics.collections import ContextRecall, Faithfulness
 
         self.model = model
+        self._daily_limit_hit = False
         self._client = OpenAI(
             api_key=api_key,
             base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
             timeout=45,
             max_retries=1,
-            http_client=DefaultHttpxClient(event_hooks={"response": [_honor_rate_limit]}),
+            http_client=DefaultHttpxClient(event_hooks={"response": [self._observe_rate_limit]}),
         )
         llm = llm_factory(
             model,
@@ -62,13 +73,26 @@ class GeminiJudge:
         self._faithfulness = Faithfulness(llm=llm)
         self._context_recall = ContextRecall(llm=llm)
 
+    def _observe_rate_limit(self, response: httpx.Response) -> None:
+        if response.status_code == 429 and _daily_quota(response.read().decode(errors="replace")):
+            self._daily_limit_hit = True
+            response.headers["x-should-retry"] = "false"
+        else:
+            _honor_rate_limit(response)
+
+    def _check_daily_quota(self, error: Exception) -> None:
+        if self._daily_limit_hit or (
+            getattr(error, "status_code", None) == 429 and _daily_quota(str(error))
+        ):
+            raise DailyQuotaExceeded("Gemini daily quota exhausted. Scoring is paused.") from error
+
     @classmethod
-    def from_environment(cls) -> "GeminiJudge":
+    def from_environment(cls, model: str | None = None) -> "GeminiJudge":
         load_dotenv()
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key:
             raise ValueError("Set GEMINI_API_KEY in rag-probe or use --no-llm")
-        model = os.getenv("JUDGE_MODEL", "").strip() or "gemini-3.5-flash-lite"
+        model = model or os.getenv("JUDGE_MODEL", "").strip() or "gemini-3.5-flash-lite"
         return cls(api_key, model)
 
     def __enter__(self) -> "GeminiJudge":
@@ -146,16 +170,17 @@ class GeminiJudge:
             if verdict is None:
                 raise ValueError("Gemini did not return a structured verdict")
         except Exception as error:
+            self._check_daily_quota(error)
             return {"status": "error", "reason": _error_message(error)}
 
         record["checks"]["correctness"] = "passed" if verdict.correct else "failed"
         return {"status": "scored", "reason": verdict.explanation}
 
-    @staticmethod
-    def _metric(metric, **kwargs) -> dict:
+    def _metric(self, metric, **kwargs) -> dict:
         try:
             value = float(metric.score(**kwargs).value)
         except Exception as error:
+            self._check_daily_quota(error)
             return {"status": "error", "reason": _error_message(error)}
         if not math.isfinite(value):
             return _skipped("Metric returned no finite score")
@@ -163,7 +188,7 @@ class GeminiJudge:
             return {"status": "error", "reason": "Metric score is outside [0, 1]"}
         return {"status": "scored", "score": value}
 
-    def score(self, record: dict) -> None:
+    def score(self, record: dict, checkpoint: Callable[[], None] | None = None) -> None:
         answer = record.get("answer")
         reference = record.get("reference")
         if not answer or record.get("error"):
@@ -173,8 +198,10 @@ class GeminiJudge:
         else:
             reason = None
 
-        if record.get("judge", {}).get("status") != "scored":
+        if record.get("judge", {}).get("status") not in {"scored", "skipped"}:
             record["judge"] = _skipped(reason) if reason else self._correctness(record)
+            if checkpoint:
+                checkpoint()
         contexts = record.get("contexts")
         if reason is None and (
             not isinstance(contexts, list)
@@ -182,18 +209,15 @@ class GeminiJudge:
             or not all(isinstance(text, str) and text.strip() for text in contexts)
         ):
             reason = "No usable retrieved contexts"
-        if reason:
-            record["ragas"] = {
-                "faithfulness": _skipped(reason),
-                "context_recall": _skipped(reason),
-            }
-            return
 
         common = {"user_input": record["question"], "retrieved_contexts": contexts}
         metrics = record.setdefault("ragas", {})
-        if metrics.get("faithfulness", {}).get("status") != "scored":
-            metrics["faithfulness"] = self._metric(self._faithfulness, response=answer, **common)
-        if metrics.get("context_recall", {}).get("status") != "scored":
-            metrics["context_recall"] = self._metric(
-                self._context_recall, reference=reference, **common
-            )
+        for name, metric, inputs in (
+            ("faithfulness", self._faithfulness, {"response": answer}),
+            ("context_recall", self._context_recall, {"reference": reference}),
+        ):
+            if metrics.get(name, {}).get("status") in {"scored", "skipped"}:
+                continue
+            metrics[name] = _skipped(reason) if reason else self._metric(metric, **common, **inputs)
+            if checkpoint:
+                checkpoint()
