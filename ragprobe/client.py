@@ -7,7 +7,10 @@ import httpx
 
 
 class RagClient:
-    def __init__(self, base_url: str, timeout_seconds: float) -> None:
+    def __init__(
+        self, base_url: str, timeout_seconds: float, *, minimum_retry_delay: float = 0,
+    ) -> None:
+        self._minimum_retry_delay = minimum_retry_delay
         self._http = httpx.Client(
             base_url=base_url.rstrip("/") + "/",
             timeout=timeout_seconds,
@@ -40,7 +43,7 @@ class RagClient:
             # Return the rate limit if the server asks for more than a short wait.
             if delay > 30:
                 break
-            time.sleep(delay)
+            time.sleep(max(delay, self._minimum_retry_delay))
             response = self._http.post(path, **kwargs)
         return response
 

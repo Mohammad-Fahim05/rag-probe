@@ -1,15 +1,17 @@
+import argparse
 import json
 from importlib.util import find_spec
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import httpx
 
 from ragprobe.checks import check_response
-from ragprobe.cli import create_api, load_local, run_case
+from ragprobe.cli import create_api, load_local, run_baseline, run_case
+from ragprobe.client import RagClient
 from ragprobe.report import compare_runs, failure_rows, runs_directory, write_run
 from ragprobe.users import simulated_cases
 
@@ -63,6 +65,55 @@ class CheckResponseTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
+    def test_baseline_paces_upload_setup_turns_and_case_boundaries(self):
+        config = {
+            "base_url": "http://127.0.0.1:8000", "timeout_seconds": 120,
+            "repeats": 2, "delay_seconds": 10, "document_description": "Policy",
+        }
+        cases = [
+            {"id": "follow-up", "split": "dev", "setup": ["Setup 1", "Setup 2"], "question": "Follow-up"},
+            {"id": "separate", "split": "dev", "question": "One shot"},
+        ]
+        events = []
+
+        def reply(question, session_id):
+            events.append(question)
+            return httpx.Response(200, json={"result": {"content": "Reply"}})
+
+        def upload(*args):
+            events.append("upload")
+            return httpx.Response(200, json={"status": True}, request=httpx.Request("POST", config["base_url"]))
+
+        with tempfile.TemporaryDirectory() as tempdir, patch.dict(
+            "os.environ", {"RAGPROBE_OUTPUT_DIR": tempdir},
+        ), patch("ragprobe.cli.load_config", return_value=config), patch(
+            "ragprobe.cli.load_cases", return_value=cases,
+        ), patch("ragprobe.cli.sleep", side_effect=events.append), patch("ragprobe.cli.RagClient") as factory:
+            client = factory.return_value.__enter__.return_value
+            client.query.side_effect = reply
+            client.upload_policy.side_effect = upload
+            run_baseline(argparse.Namespace(name="pacing", split="dev", upload=True))
+            factory.assert_called_once_with(config["base_url"], 120, minimum_retry_delay=10)
+
+        self.assertEqual(events, [
+            "upload", 10, "Setup 1", 10, "Setup 2", 10, "Follow-up", 10, "One shot",
+            10, "Setup 1", 10, "Setup 2", 10, "Follow-up", 10, "One shot",
+        ])
+
+    def test_retries_use_the_larger_of_run_delay_and_provider_delay(self):
+        with patch("ragprobe.client.httpx.Client") as transport, patch("ragprobe.client.time.sleep") as sleep:
+            transport.return_value.post.side_effect = [
+                httpx.Response(429),
+                httpx.Response(429, headers={"Retry-After": "15"}),
+                httpx.Response(200),
+            ]
+            with RagClient("http://127.0.0.1:8000", 120, minimum_retry_delay=10) as client:
+                response = client.query("Follow-up", "session")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(sleep.call_args_list, [call(10), call(15)])
+        self.assertEqual(transport.return_value.post.call_count, 3)
+
     def test_follow_up_reuses_session_and_next_case_gets_a_new_session(self):
         client = Mock()
         client.query.return_value = httpx.Response(200, json={"result": {"content": "Reply"}})

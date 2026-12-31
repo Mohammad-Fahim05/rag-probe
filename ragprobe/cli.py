@@ -151,7 +151,9 @@ def run_baseline(args: argparse.Namespace, judge=None, simulator=None) -> None:
     }
     with lock_scoring(directory):
         try:
-            with RagClient(config["base_url"], config["timeout_seconds"]) as client:
+            with RagClient(
+                config["base_url"], config["timeout_seconds"], minimum_retry_delay=delay,
+            ) as client:
                 if args.upload:
                     response = client.upload_policy(POLICY, config["document_description"])
                     data["upload"] = {"filename": "policy.txt", "status_code": response.status_code}
