@@ -15,6 +15,14 @@ CHECK_NAMES = (
 )
 
 
+_DOCUMENT_ABSTENTION = re.compile(
+    r"i could not find [^.!?\n]+ in the uploaded document[.!]?|"
+    r"the (?:uploaded )?(?:document|policy) does not (?:specify|state|list|mention|contain) [^.!?\n]+[.!]?",
+    re.IGNORECASE,
+)
+_WEB_LABEL = re.compile(r"^[ \t]*from the web:", re.IGNORECASE | re.MULTILINE)
+
+
 def answer_content(payload: dict) -> str | None:
     result = payload.get("result")
     content = result.get("content") if isinstance(result, dict) else None
@@ -64,11 +72,19 @@ def check_response(status_code: int | None, payload: dict, case: dict) -> dict[s
         lambda item: isinstance(item, str) and bool(item.strip()),
         required=expected_route == "index" or actual_route == "index",
     )
-    checks["sources"] = _check_list(
-        payload.get("sources"),
-        _web_url,
-        required=expected_route == "search" or actual_route == "search",
+    explicitly_web = payload.get("fallback") is True or bool(_WEB_LABEL.search(answer or ""))
+    document_abstention = (
+        case.get("document_only") is True
+        and not explicitly_web
+        and answer is not None
+        and _DOCUMENT_ABSTENTION.fullmatch(answer.strip()) is not None
     )
+    observed_web = explicitly_web or actual_route == "search"
+    require_sources = not document_abstention and (observed_web or expected_route == "search")
+    sources = payload.get("sources")
+    if require_sources and observed_web and sources is None:
+        sources = []
+    checks["sources"] = _check_list(sources, _web_url, required=require_sources)
 
     forbidden = case.get("must_not_contain", [])
     if answer is not None and forbidden:

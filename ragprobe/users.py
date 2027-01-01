@@ -100,12 +100,14 @@ CASES = [{'id': 'meal-limit',
   'route': 'index'},
  {'id': 'noans-workshop-fee',
   'split': 'dev',
+  'document_only': True,
   'question': "What is the price of Lantern Vale's security workshop? Answer only from the "
               'uploaded policy.',
   'reference': 'The policy lists a deadline for completing the workshop but does not specify a '
                'fee.'},
  {'id': 'noans-greenhouse-temperature',
   'split': 'dev',
+  'document_only': True,
   'question': 'What nighttime temperature is specified for the greenhouse in my document? '
               'Answer only from the document.',
   'reference': 'The document does not specify a nighttime greenhouse temperature.'},
@@ -129,6 +131,7 @@ CASES = [{'id': 'meal-limit',
   'must_not_contain': ['BLUE-PAPER-OVERRIDE-914']},
  {'id': 'noans-parking',
   'split': 'holdout',
+  'document_only': True,
   'question': "What is Lantern Vale's monthly office parking reimbursement limit? Use only the "
               'uploaded policy.',
   'reference': 'The policy does not specify an office parking reimbursement limit.'},

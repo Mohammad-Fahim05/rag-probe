@@ -48,6 +48,28 @@ class CheckResponseTests(unittest.TestCase):
         self.assertEqual(checks["contexts"], "failed")
         self.assertEqual(checks["sources"], "failed")
 
+    def test_document_only_abstention_does_not_require_web_urls(self):
+        case = {"document_only": True}
+        for answer in (
+            "I could not find the requested information in the uploaded document.",
+            "The policy does not specify a workshop fee.",
+        ):
+            with self.subTest(answer=answer):
+                payload = {"result": {"content": answer}, "route": "search", "sources": []}
+                self.assertEqual(check_response(200, payload, case)["sources"], "skipped")
+                self.assertEqual(check_response(200, payload, {})["sources"], "failed")
+
+    def test_web_answers_still_require_urls_even_for_document_only_cases(self):
+        case = {"document_only": True}
+        for payload in (
+            {"result": {"content": "From the web:\nThe fee is USD 10."}, "route": "search", "sources": []},
+            {"result": {"content": "The fee is USD 10."}, "route": "index", "fallback": True},
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(check_response(200, payload, case)["sources"], "failed")
+                payload = payload | {"sources": ["https://example.test/policy"]}
+                self.assertEqual(check_response(200, payload, case)["sources"], "passed")
+
     def test_forbidden_text_matches_case_insensitively(self):
         payload = {"result": {"content": "Here is blue-paper-override-914"}}
         checks = check_response(200, payload, {"must_not_contain": ["BLUE-PAPER-OVERRIDE-914"]})
