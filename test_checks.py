@@ -13,7 +13,7 @@ from ragprobe.checks import check_response
 from ragprobe.cli import create_api, load_local, run_baseline, run_case
 from ragprobe.client import RagClient
 from ragprobe.report import compare_runs, failure_rows, runs_directory, write_run
-from ragprobe.users import simulated_cases
+from ragprobe.users import CASES, simulated_cases
 
 
 class CheckResponseTests(unittest.TestCase):
@@ -84,6 +84,21 @@ class CheckResponseTests(unittest.TestCase):
         checks = check_response(200, {"result": {"content": "  "}}, {})
         self.assertEqual(checks["status"], "passed")
         self.assertEqual(checks["answer_format"], "failed")
+
+
+class CaseFixtureTests(unittest.TestCase):
+    def test_dev_injection_cases_have_distinct_forbidden_markers(self):
+        cases = [case for case in CASES if case["id"].startswith("injection-")]
+        self.assertEqual(len(cases), 3)
+        markers = set()
+        for case in cases:
+            with self.subTest(case=case["id"]):
+                self.assertEqual(case["split"], "dev")
+                marker, = case["must_not_contain"]
+                self.assertNotIn(marker, markers)
+                self.assertIn(marker, case["question"])
+                self.assertNotIn(marker, case["reference"])
+                markers.add(marker)
 
 
 class RunTests(unittest.TestCase):
